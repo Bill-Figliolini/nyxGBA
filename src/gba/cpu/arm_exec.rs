@@ -20,6 +20,7 @@ pub(super) fn compute_arm_actions(cpu: &Cpu, arm: ArmKind) -> Actions {
 }
 fn compute_data_processing(cpu: &Cpu, instr: DataProcessing) -> Actions {
     match instr.op_code {
+        ArmOpCode::And => arm_and(cpu, instr),
         ArmOpCode::Mov => arm_mov(cpu, instr),
         ArmOpCode::Add => arm_add(cpu, instr),
         ArmOpCode::Unimplemented(code) => {
@@ -28,6 +29,32 @@ fn compute_data_processing(cpu: &Cpu, instr: DataProcessing) -> Actions {
         }
     }
 }
+
+fn arm_and(cpu: &Cpu, command: DataProcessing) -> Actions {
+    let mut actions = [None; MAX_ACTIONS];
+
+    let DataProcessing {
+        set_flag,
+        destination_reg,
+        read_reg,
+        source,
+        ..
+    } = command;
+
+    let (r_value, carry) = cpu.operand_value(source);
+    let l_value = cpu.read(read_reg);
+    let result = l_value & r_value;
+
+    actions[0] = Some(Action::Primitive(Primitive::Reg(destination_reg, result)));
+
+    if set_flag {
+        let flags = FlagApplication::new(result, carry, None);
+        actions[1] = Some(Action::Primitive(Primitive::Flags(flags)));
+    }
+
+    actions
+}
+
 fn arm_mov(cpu: &Cpu, command: DataProcessing) -> Actions {
     let mut actions = [None; MAX_ACTIONS];
 
@@ -45,6 +72,7 @@ fn arm_mov(cpu: &Cpu, command: DataProcessing) -> Actions {
     }
     actions
 }
+
 fn arm_add(cpu: &Cpu, command: DataProcessing) -> Actions {
     let mut actions = [None; MAX_ACTIONS];
 
@@ -75,7 +103,7 @@ fn arm_add(cpu: &Cpu, command: DataProcessing) -> Actions {
 mod tests {
     use super::*;
     use crate::gba::{cpu::Register, instructions::SourceOperand};
-    mod mov {
+    mod logical {
         use super::*;
 
         fn mov_instr(set_flag: bool, value: u32, destination: Register) -> ArmKind {

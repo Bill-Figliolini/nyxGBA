@@ -22,6 +22,7 @@ pub(crate) fn parse_arm(input: Bitfield) -> ArmInstruction {
 fn determine_opcode(instr: Bitfield) -> ArmOpCode {
     let code = instr.bits(21, 4);
     match code {
+        0x0 => ArmOpCode::And,
         0xD => ArmOpCode::Mov,
         0x4 => ArmOpCode::Add,
         _ => ArmOpCode::Unimplemented(instr),
@@ -29,9 +30,10 @@ fn determine_opcode(instr: Bitfield) -> ArmOpCode {
 }
 fn is_data_processing(input: Bitfield) -> bool {
     let bits_26_27 = input.bits(26, 2);
-
-    //TODO: Add holes, when relevant
-    bits_26_27 == 0b00
+    let mul_or_halfword = input.bits(25, 3) == 0 && input.bit(7) && input.bit(4);
+    // TST/TEQ/CMP/CMN (opcode 10xx) require S=1; with S=0 this space is MRS/MSR/BX
+    let psr_or_bx = input.bits(23, 2) == 0b10 && !input.bit(20);
+    bits_26_27 == 0b00 && !mul_or_halfword && !psr_or_bx
 }
 
 fn parse_data_processing(input: Bitfield) -> ArmKind {
@@ -82,11 +84,37 @@ mod tests {
 
             assert_eq!(actual_output, expected_output);
         }
+
         #[test]
         fn add_instruction() {
             // cond=AL | 00 | I=0 | ADD | S=1 | Rn=R7 | Rd=R8 | shift=0 | LSL | 0 | Rm=R6
             let instruction = Bitfield::new(0b1110_0000_1001_0111_1000_0000_0000_0110);
             let op_code = ArmOpCode::Add;
+            let read_reg = Register::R7;
+            let destination_reg = Register::R8;
+            let set_flag = true;
+            let source = SourceOperand::Register {
+                register: Register::R6,
+                shift: None,
+            };
+            let expected_output = ArmKind::DataProcessing(DataProcessing {
+                op_code,
+                set_flag,
+                destination_reg,
+                read_reg,
+                source,
+            });
+
+            let actual_output = parse_data_processing(instruction);
+
+            assert_eq!(actual_output, expected_output);
+        }
+
+        #[test]
+        fn and_instruction() {
+            // cond=AL | 00 | I=0 | AND | S=1 | Rn=R7 | Rd=R8 | shift=0 | LSL | 0 | Rm=R6
+            let instruction = Bitfield::new(0b1110_0000_0001_0111_1000_0000_0000_0110);
+            let op_code = ArmOpCode::And;
             let read_reg = Register::R7;
             let destination_reg = Register::R8;
             let set_flag = true;
