@@ -1,5 +1,5 @@
 Implement the rest of the algebraic commands.
-Completed: AND, MOV, ADD
+Completed: AND, EOR, MOV, ADD
 
 Next Step:
-Broaden usage of general table-test
+Further the ALU commands

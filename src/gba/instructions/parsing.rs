@@ -23,8 +23,9 @@ fn determine_opcode(instr: Bitfield) -> ArmOpCode {
     let code = instr.bits(21, 4);
     match code {
         0x0 => ArmOpCode::And,
-        0xD => ArmOpCode::Mov,
+        0x1 => ArmOpCode::Eor,
         0x4 => ArmOpCode::Add,
+        0xD => ArmOpCode::Mov,
         _ => ArmOpCode::Unimplemented(instr),
     }
 }

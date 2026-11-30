@@ -73,6 +73,7 @@ impl ArmCondition {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ArmOpCode {
     And,
+    Eor,
     Mov,
     Add,
     Unimplemented(Bitfield),
