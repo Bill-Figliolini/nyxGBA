@@ -24,7 +24,12 @@ fn determine_opcode(instr: Bitfield) -> ArmOpCode {
     match code {
         0x0 => ArmOpCode::And,
         0x1 => ArmOpCode::Eor,
+        0x2 => ArmOpCode::Sub,
+        0x3 => ArmOpCode::Rsb,
         0x4 => ArmOpCode::Add,
+        0x5 => ArmOpCode::Adc,
+        0x6 => ArmOpCode::Sbc,
+        0x7 => ArmOpCode::Rsc,
         0xD => ArmOpCode::Mov,
         _ => ArmOpCode::Unimplemented(instr),
     }

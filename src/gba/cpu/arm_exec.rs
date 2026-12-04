@@ -34,8 +34,13 @@ fn compute_data_processing(cpu: &Cpu, instr: DataProcessing) -> Actions {
     let output = match op_code {
         ArmOpCode::And => ArmOutput::logical(l_value & r_value, shifter_carry),
         ArmOpCode::Eor => ArmOutput::logical(l_value ^ r_value, shifter_carry),
+        ArmOpCode::Sub => ArmOutput::add_with_carry(l_value, !r_value, true),
+        ArmOpCode::Rsb => ArmOutput::add_with_carry(r_value, !l_value, true),
+        ArmOpCode::Add => ArmOutput::add_with_carry(l_value, r_value, false),
+        ArmOpCode::Adc => ArmOutput::add_with_carry(l_value, r_value, cpu.cpsr.carry()),
+        ArmOpCode::Sbc => ArmOutput::add_with_carry(l_value, !r_value, cpu.cpsr.carry()),
+        ArmOpCode::Rsc => ArmOutput::add_with_carry(r_value, !l_value, cpu.cpsr.carry()),
         ArmOpCode::Mov => ArmOutput::logical(r_value, shifter_carry),
-        ArmOpCode::Add => ArmOutput::add(l_value, r_value),
         ArmOpCode::Unimplemented(code) => {
             log_error(&format!("Unknown instruction found: {code}"));
             return actions;
@@ -68,12 +73,9 @@ impl ArmOutput {
             overflow: None,
         }
     }
-    fn add(l_value: u32, r_value: u32) -> Self {
-        let (value, carry) = l_value.overflowing_add(r_value);
-        let overflow = l_value
-            .cast_signed()
-            .overflowing_add(r_value.cast_signed())
-            .1;
+    fn add_with_carry(l_value: u32, r_value: u32, carry_in: bool) -> Self {
+        let (value, carry) = l_value.carrying_add(r_value, carry_in);
+        let overflow = ((l_value ^ value) & (r_value ^ value)) & 0x8000_0000 != 0;
         Self {
             value,
             carry: Some(carry),
@@ -100,6 +102,13 @@ mod tests {
         cpu.write(R2, 0x7FFF_FFFF);
         cpu.write(R3, 0x8000_0000);
         cpu.write(R4, 0xFFFF_FFFF);
+        cpu
+    }
+
+    /// Same registers as `fixture_cpu`, with the carry flag set so carry-in reads as 1.
+    fn fixture_cpu_carry_set() -> Cpu {
+        let mut cpu = fixture_cpu();
+        cpu.cpsr.set_carry(true);
         cpu
     }
 
@@ -176,6 +185,7 @@ mod tests {
     const F: Option<bool> = Some(false);
     const KEEP: Option<bool> = None;
 
+    /// Rows run against `fixture_cpu`, whose carry flag is clear.
     #[rustfmt::skip]
     const CASES: &[(DataProcessing, Actions)] = &[
         // MOV: sets zero flag on zero
@@ -196,6 +206,52 @@ mod tests {
         (dp(Add, S, R1, R4, 0xFFFF_FFFF), expect(R1, 0xFFFF_FFFE, nzcv(true, false, T, F))),
         // ADD: sets overflow flag on overflow of two negatives (i32::MIN + i32::MIN)
         (dp(Add, S, R1, R3, 0x8000_0000), expect(R1, 0, nzcv(false, true, T, T))),
+        // SUB: borrow clears carry and wraps to u32::MAX (0 - 1)
+        (dp(Sub, S, R1, R0, 1), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // SUB: no borrow sets carry and zero (1 - 1)
+        (dp(Sub, S, R1, R1, 1), expect(R1, 0, nzcv(false, true, T, F))),
+        // SUB: sets overflow on signed underflow (i32::MIN - 1)
+        (dp(Sub, S, R1, R3, 1), expect(R1, 0x7FFF_FFFF, nzcv(false, false, T, T))),
+        // SUB: sets overflow subtracting a negative from a positive (i32::MAX - -1); needs carry-in in the overflow calc
+        (dp(Sub, S, R1, R2, 0xFFFF_FFFF), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // SUB: sets overflow negating i32::MIN (0 - i32::MIN); needs carry-in in the overflow calc
+        (dp(Sub, S, R1, R0, 0x8000_0000), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // SUB: subtracting zero sets carry, no overflow (i32::MIN - 0); needs carry-in in the overflow calc
+        (dp(Sub, S, R1, R3, 0), expect(R1, 0x8000_0000, nzcv(true, false, T, F))),
+        // SUB: negative minus positive without overflow (-1 - 1)
+        (dp(Sub, S, R1, R4, 1), expect(R1, 0xFFFF_FFFE, nzcv(true, false, T, F))),
+        // SUB: does not set flags without set_flag
+        (dp(Sub, NO_S, R1, R1, 1), expect_no_flags(R1, 0)),
+        // RSB: subtracts the register from the immediate, no borrow sets carry (1 - 0)
+        (dp(Rsb, S, R1, R0, 1), expect(R1, 1, nzcv(false, false, T, F))),
+        // RSB: borrow clears carry and wraps to u32::MAX (0 - 1)
+        (dp(Rsb, S, R1, R1, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // RSB: no borrow sets carry and zero (1 - 1)
+        (dp(Rsb, S, R1, R1, 1), expect(R1, 0, nzcv(false, true, T, F))),
+        // RSB: sets overflow negating i32::MIN (0 - i32::MIN)
+        (dp(Rsb, S, R1, R3, 0), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // RSB: sets overflow on signed underflow (i32::MIN - i32::MAX)
+        (dp(Rsb, S, R1, R2, 0x8000_0000), expect(R1, 1, nzcv(false, false, T, T))),
+        // RSB: does not set flags without set_flag
+        (dp(Rsb, NO_S, R1, R1, 3), expect_no_flags(R1, 2)),
+        // ADC: clear carry-in adds nothing extra (1 + 1 + 0)
+        (dp(Adc, S, R1, R1, 1), expect(R1, 2, nzcv(false, false, F, F))),
+        // ADC: clear carry-in does not carry out (u32::MAX + 0 + 0)
+        (dp(Adc, S, R1, R4, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // ADC: sets overflow flag on signed overflow (i32::MAX + 1 + 0)
+        (dp(Adc, S, R1, R2, 1), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // SBC: clear carry-in borrows one extra, no borrow out (1 - 0 - 1)
+        (dp(Sbc, S, R1, R1, 0), expect(R1, 0, nzcv(false, true, T, F))),
+        // SBC: clear carry-in borrow wraps to u32::MAX (0 - 0 - 1)
+        (dp(Sbc, S, R1, R0, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // SBC: clear carry-in alone causes signed underflow (i32::MIN - 0 - 1)
+        (dp(Sbc, S, R1, R3, 0), expect(R1, 0x7FFF_FFFF, nzcv(false, false, T, T))),
+        // RSC: clear carry-in borrows one extra, no borrow out (1 - 0 - 1)
+        (dp(Rsc, S, R1, R0, 1), expect(R1, 0, nzcv(false, true, T, F))),
+        // RSC: clear carry-in borrow wraps to u32::MAX (0 - 0 - 1)
+        (dp(Rsc, S, R1, R0, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // RSC: clear carry-in alone causes signed underflow (i32::MIN - 0 - 1)
+        (dp(Rsc, S, R1, R0, 0x8000_0000), expect(R1, 0x7FFF_FFFF, nzcv(false, false, T, T))),
         // AND: clears bits not set in both operands
         (dp(And, S, R1, R4, 0x0F), expect(R1, 0x0F, nzcv(false, false, KEEP, KEEP))),
         // AND: sets zero flag when operands share no bits
@@ -222,9 +278,48 @@ mod tests {
         (dp_rot(Eor, S, R1, R1, 0x04, 2), expect(R1, 0, nzcv(false, true, F, KEEP))),
     ];
 
+    /// Rows run against `fixture_cpu_carry_set`, for ops that read the carry flag as carry-in.
+    #[rustfmt::skip]
+    const CARRY_SET_CASES: &[(DataProcessing, Actions)] = &[
+        // ADC: set carry-in adds one (1 + 1 + 1)
+        (dp(Adc, S, R1, R1, 1), expect(R1, 3, nzcv(false, false, F, F))),
+        // ADC: carry-in alone causes unsigned carry out (u32::MAX + 0 + 1)
+        (dp(Adc, S, R1, R4, 0), expect(R1, 0, nzcv(false, true, T, F))),
+        // ADC: carry-in alone causes signed overflow (i32::MAX + 0 + 1); needs carry-in in the overflow calc
+        (dp(Adc, S, R1, R2, 0), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // ADC: carries out with both operands maxed (u32::MAX + u32::MAX + 1)
+        (dp(Adc, S, R1, R4, 0xFFFF_FFFF), expect(R1, 0xFFFF_FFFF, nzcv(true, false, T, F))),
+        // ADC: does not set flags without set_flag
+        (dp(Adc, NO_S, R1, R1, 1), expect_no_flags(R1, 3)),
+        // SBC: set carry-in behaves like SUB, no borrow sets carry and zero (1 - 1)
+        (dp(Sbc, S, R1, R1, 1), expect(R1, 0, nzcv(false, true, T, F))),
+        // SBC: set carry-in behaves like SUB, borrow clears carry (0 - 1)
+        (dp(Sbc, S, R1, R0, 1), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // SBC: subtracting zero sets carry, no overflow (i32::MIN - 0)
+        (dp(Sbc, S, R1, R3, 0), expect(R1, 0x8000_0000, nzcv(true, false, T, F))),
+        // SBC: does not set flags without set_flag
+        (dp(Sbc, NO_S, R1, R1, 1), expect_no_flags(R1, 0)),
+        // RSC: subtracts the register from the immediate (3 - 1)
+        (dp(Rsc, S, R1, R1, 3), expect(R1, 2, nzcv(false, false, T, F))),
+        // RSC: borrow clears carry and wraps to u32::MAX (0 - 1)
+        (dp(Rsc, S, R1, R1, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, F, F))),
+        // RSC: sets overflow negating i32::MIN (0 - i32::MIN)
+        (dp(Rsc, S, R1, R3, 0), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
+        // RSC: does not set flags without set_flag
+        (dp(Rsc, NO_S, R1, R1, 3), expect_no_flags(R1, 2)),
+    ];
+
     #[test]
     fn data_processing_tests() {
         let cpu = fixture_cpu();
         table_test(CASES, |&instr| compute_data_processing(&cpu, instr));
+    }
+
+    #[test]
+    fn data_processing_carry_set_tests() {
+        let cpu = fixture_cpu_carry_set();
+        table_test(CARRY_SET_CASES, |&instr| {
+            compute_data_processing(&cpu, instr)
+        });
     }
 }

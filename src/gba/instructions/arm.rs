@@ -74,8 +74,13 @@ impl ArmCondition {
 pub(crate) enum ArmOpCode {
     And,
     Eor,
-    Mov,
+    Sub,
+    Rsb,
     Add,
+    Adc,
+    Sbc,
+    Rsc,
+    Mov,
     Unimplemented(Bitfield),
 }
 
