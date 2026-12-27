@@ -32,25 +32,26 @@ fn compute_data_processing(cpu: &Cpu, instr: DataProcessing) -> Actions {
     let l_value = cpu.read(read_reg);
 
     let output = match op_code {
-        ArmOpCode::And => ArmOutput::logical(l_value & r_value, shifter_carry),
-        ArmOpCode::Eor => ArmOutput::logical(l_value ^ r_value, shifter_carry),
-        ArmOpCode::Sub => ArmOutput::add_with_carry(l_value, !r_value, true),
+        ArmOpCode::And | ArmOpCode::Tst => ArmOutput::logical(l_value & r_value, shifter_carry),
+        ArmOpCode::Eor | ArmOpCode::Teq => ArmOutput::logical(l_value ^ r_value, shifter_carry),
+        ArmOpCode::Sub | ArmOpCode::Cmp => ArmOutput::add_with_carry(l_value, !r_value, true),
         ArmOpCode::Rsb => ArmOutput::add_with_carry(r_value, !l_value, true),
-        ArmOpCode::Add => ArmOutput::add_with_carry(l_value, r_value, false),
+        ArmOpCode::Add | ArmOpCode::Cmn => ArmOutput::add_with_carry(l_value, r_value, false),
         ArmOpCode::Adc => ArmOutput::add_with_carry(l_value, r_value, cpu.cpsr.carry()),
         ArmOpCode::Sbc => ArmOutput::add_with_carry(l_value, !r_value, cpu.cpsr.carry()),
         ArmOpCode::Rsc => ArmOutput::add_with_carry(r_value, !l_value, cpu.cpsr.carry()),
         ArmOpCode::Mov => ArmOutput::logical(r_value, shifter_carry),
-        ArmOpCode::Unimplemented(code) => {
-            log_error(&format!("Unknown instruction found: {code}"));
-            return actions;
-        }
+        ArmOpCode::Orr => ArmOutput::logical(l_value | r_value, shifter_carry),
+        ArmOpCode::Bic => ArmOutput::logical(l_value & !r_value, shifter_carry),
+        ArmOpCode::Mvn => ArmOutput::logical(!r_value, shifter_carry),
     };
 
-    actions[0] = Some(Action::Primitive(Primitive::Reg(
-        destination_reg,
-        output.value,
-    )));
+    if !op_code.is_comparison() {
+        actions[0] = Some(Action::Primitive(Primitive::Reg(
+            destination_reg,
+            output.value,
+        )));
+    }
     if set_flag {
         let flags = FlagApplication::new(output.value, output.carry, output.overflow);
         actions[1] = Some(Action::Primitive(Primitive::Flags(flags)));
@@ -179,6 +180,17 @@ mod tests {
         ]
     }
 
+    /// Expects only a flag update, for ops that discard their result (TST, TEQ, CMP, CMN).
+    /// Flags keep the slot they have in `expect`; the register write slot is left empty.
+    const fn expect_only_flags(flags: FlagApplication) -> Actions {
+        [
+            None,
+            Some(Action::Primitive(Primitive::Flags(flags))),
+            None,
+            None,
+        ]
+    }
+
     const S: bool = true;
     const NO_S: bool = false;
     const T: Option<bool> = Some(true);
@@ -276,9 +288,84 @@ mod tests {
         (dp_rot(Eor, S, R1, R0, 0x02, 2), expect(R1, 0x8000_0000, nzcv(true, false, T, KEEP))),
         // EOR: shifter carry out (clear) reaches carry flag (0x04 ror 2 = 0x1)
         (dp_rot(Eor, S, R1, R1, 0x04, 2), expect(R1, 0, nzcv(false, true, F, KEEP))),
+        // ORR: keeps bits set in either or both operands
+        (dp(Orr, S, R1, R1, 0x3), expect(R1, 0x3, nzcv(false, false, KEEP, KEEP))),
+        // ORR: sets zero flag when both operands are zero
+        (dp(Orr, S, R1, R0, 0), expect(R1, 0, nzcv(false, true, KEEP, KEEP))),
+        // ORR: sets negative flag on high bit
+        (dp(Orr, S, R1, R1, 0x8000_0000), expect(R1, 0x8000_0001, nzcv(true, false, KEEP, KEEP))),
+        // ORR: does not set flags without set_flag
+        (dp(Orr, NO_S, R1, R1, 0x2), expect_no_flags(R1, 0x3)),
+        // ORR: shifter carry out (set) reaches carry flag (0x02 ror 2 = 0x8000_0000)
+        (dp_rot(Orr, S, R1, R0, 0x02, 2), expect(R1, 0x8000_0000, nzcv(true, false, T, KEEP))),
+        // ORR: shifter carry out (clear) reaches carry flag (0x04 ror 2 = 0x1)
+        (dp_rot(Orr, S, R1, R0, 0x04, 2), expect(R1, 0x1, nzcv(false, false, F, KEEP))),
+        // BIC: clears the register bits that are set in the immediate, and sets negative flag
+        (dp(Bic, S, R1, R4, 0x0F), expect(R1, 0xFFFF_FFF0, nzcv(true, false, KEEP, KEEP))),
+        // BIC: inverts the immediate, not the register; sets zero flag (1 & !3)
+        (dp(Bic, S, R1, R1, 0x3), expect(R1, 0, nzcv(false, true, KEEP, KEEP))),
+        // BIC: does not set flags without set_flag
+        (dp(Bic, NO_S, R1, R4, 0xFF), expect_no_flags(R1, 0xFFFF_FF00)),
+        // BIC: shifter carry out (set) is taken before inversion (0x02 ror 2 = 0x8000_0000)
+        (dp_rot(Bic, S, R1, R4, 0x02, 2), expect(R1, 0x7FFF_FFFF, nzcv(false, false, T, KEEP))),
+        // BIC: shifter carry out (clear) is taken before inversion (0x04 ror 2 = 0x1)
+        (dp_rot(Bic, S, R1, R4, 0x04, 2), expect(R1, 0xFFFF_FFFE, nzcv(true, false, F, KEEP))),
+        // MVN: inverts the immediate and ignores the read register
+        (dp(Mvn, S, R1, R1, 0xFFFF_FF00), expect(R1, 0xFF, nzcv(false, false, KEEP, KEEP))),
+        // MVN: sets zero flag when every bit was set
+        (dp(Mvn, S, R1, R4, 0xFFFF_FFFF), expect(R1, 0, nzcv(false, true, KEEP, KEEP))),
+        // MVN: sets negative flag on high bit
+        (dp(Mvn, S, R1, R0, 0), expect(R1, 0xFFFF_FFFF, nzcv(true, false, KEEP, KEEP))),
+        // MVN: does not set flags without set_flag
+        (dp(Mvn, NO_S, R1, R0, 0), expect_no_flags(R1, 0xFFFF_FFFF)),
+        // MVN: shifter carry out (set) is taken before inversion (0x02 ror 2 = 0x8000_0000)
+        (dp_rot(Mvn, S, R1, R0, 0x02, 2), expect(R1, 0x7FFF_FFFF, nzcv(false, false, T, KEEP))),
+        // MVN: shifter carry out (clear) is taken before inversion (0x04 ror 2 = 0x1)
+        (dp_rot(Mvn, S, R1, R0, 0x04, 2), expect(R1, 0xFFFF_FFFE, nzcv(true, false, F, KEEP))),
+        // TST: shared bits clear zero flag, and nothing is written (1 & 1)
+        (dp(Tst, S, R1, R1, 1), expect_only_flags(nzcv(false, false, KEEP, KEEP))),
+        // TST: sets zero flag when operands share no bits
+        (dp(Tst, S, R1, R3, 0x7FFF_FFFF), expect_only_flags(nzcv(false, true, KEEP, KEEP))),
+        // TST: sets negative flag on high bit
+        (dp(Tst, S, R1, R4, 0x8000_0000), expect_only_flags(nzcv(true, false, KEEP, KEEP))),
+        // TST: shifter carry out (set) reaches carry flag (0x02 ror 2 = 0x8000_0000)
+        (dp_rot(Tst, S, R1, R4, 0x02, 2), expect_only_flags(nzcv(true, false, T, KEEP))),
+        // TST: shifter carry out (clear) reaches carry flag (0x04 ror 2 = 0x1)
+        (dp_rot(Tst, S, R1, R4, 0x04, 2), expect_only_flags(nzcv(false, false, F, KEEP))),
+        // TEQ: differing operands clear zero flag, and nothing is written (1 ^ 3)
+        (dp(Teq, S, R1, R1, 0x3), expect_only_flags(nzcv(false, false, KEEP, KEEP))),
+        // TEQ: sets zero flag on identical operands, leaving carry and overflow alone
+        (dp(Teq, S, R1, R4, 0xFFFF_FFFF), expect_only_flags(nzcv(false, true, KEEP, KEEP))),
+        // TEQ: sets negative flag when sign bits differ (i32::MAX ^ !0)
+        (dp(Teq, S, R1, R2, 0xFFFF_FFFF), expect_only_flags(nzcv(true, false, KEEP, KEEP))),
+        // TEQ: shifter carry out (set) reaches carry flag (0x02 ror 2 = 0x8000_0000)
+        (dp_rot(Teq, S, R1, R0, 0x02, 2), expect_only_flags(nzcv(true, false, T, KEEP))),
+        // TEQ: shifter carry out (clear) reaches carry flag (0x04 ror 2 = 0x1)
+        (dp_rot(Teq, S, R1, R1, 0x04, 2), expect_only_flags(nzcv(false, true, F, KEEP))),
+        // CMP: equal operands set zero and carry despite clear carry-in, and nothing is written (1 - 1)
+        (dp(Cmp, S, R1, R1, 1), expect_only_flags(nzcv(false, true, T, F))),
+        // CMP: borrow clears carry (0 - 1)
+        (dp(Cmp, S, R1, R0, 1), expect_only_flags(nzcv(true, false, F, F))),
+        // CMP: sets overflow on signed underflow (i32::MIN - 1)
+        (dp(Cmp, S, R1, R3, 1), expect_only_flags(nzcv(false, false, T, T))),
+        // CMP: sets overflow subtracting a negative from a positive (i32::MAX - -1)
+        (dp(Cmp, S, R1, R2, 0xFFFF_FFFF), expect_only_flags(nzcv(true, false, F, T))),
+        // CMP: carry comes from the subtraction, not the shifter (0 - (0x02 ror 2))
+        (dp_rot(Cmp, S, R1, R0, 0x02, 2), expect_only_flags(nzcv(true, false, F, T))),
+        // CMN: unsigned overflow sets carry and zero, and nothing is written (u32::MAX + 1)
+        (dp(Cmn, S, R1, R4, 1), expect_only_flags(nzcv(false, true, T, F))),
+        // CMN: sets overflow flag on signed overflow (i32::MAX + 1)
+        (dp(Cmn, S, R1, R2, 1), expect_only_flags(nzcv(true, false, F, T))),
+        // CMN: sets overflow flag on overflow of two negatives (i32::MIN + i32::MIN)
+        (dp(Cmn, S, R1, R3, 0x8000_0000), expect_only_flags(nzcv(false, true, T, T))),
+        // CMN: comparing zero with zero does not carry, unlike CMP (0 + 0)
+        (dp(Cmn, S, R1, R0, 0), expect_only_flags(nzcv(false, true, F, F))),
+        // CMN: carry comes from the addition, not the shifter (0 + (0x02 ror 2))
+        (dp_rot(Cmn, S, R1, R0, 0x02, 2), expect_only_flags(nzcv(true, false, F, F))),
     ];
 
-    /// Rows run against `fixture_cpu_carry_set`, for ops that read the carry flag as carry-in.
+    /// Rows run against `fixture_cpu_carry_set`, for ops that read the carry flag as carry-in,
+    /// or that could be mistaken for one that does.
     #[rustfmt::skip]
     const CARRY_SET_CASES: &[(DataProcessing, Actions)] = &[
         // ADC: set carry-in adds one (1 + 1 + 1)
@@ -307,6 +394,8 @@ mod tests {
         (dp(Rsc, S, R1, R3, 0), expect(R1, 0x8000_0000, nzcv(true, false, F, T))),
         // RSC: does not set flags without set_flag
         (dp(Rsc, NO_S, R1, R1, 3), expect_no_flags(R1, 2)),
+        // CMN: ignores set carry-in (u32::MAX + 0)
+        (dp(Cmn, S, R1, R4, 0), expect_only_flags(nzcv(true, false, F, F))),
     ];
 
     #[test]

@@ -1,5 +1,4 @@
-Implement the rest of the algebraic commands.
-Completed: AND, EOR, MOV, ADD
+All 16 data-processing opcodes are implemented (#1).
 
 Next Step:
-Further the ALU commands
+Design the Load primitive for the action model (#2)

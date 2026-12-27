@@ -80,8 +80,21 @@ pub(crate) enum ArmOpCode {
     Adc,
     Sbc,
     Rsc,
+    Tst,
+    Teq,
+    Cmp,
+    Cmn,
+    Orr,
     Mov,
-    Unimplemented(Bitfield),
+    Bic,
+    Mvn,
+}
+
+impl ArmOpCode {
+    /// Comparisons only update flags; their result is never written to the destination register.
+    pub(crate) fn is_comparison(self) -> bool {
+        matches!(self, Self::Tst | Self::Teq | Self::Cmp | Self::Cmn)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
