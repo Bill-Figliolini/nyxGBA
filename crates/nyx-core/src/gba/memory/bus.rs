@@ -1,18 +1,16 @@
 #![expect(dead_code, reason = "Work in progress module")]
 
-use std::path::Path;
-
 use crate::gba::{
     bitmanip::Bitfield,
     memory::{
         Address,
         ram::{ON_BOARD_RAM_MASK, ON_CHIP_RAM_MASK, Ram},
-        rom::Rom,
+        rom::{Rom, RomError},
     },
 };
 
 pub(in crate::gba) struct MemoryBus {
-    pub rom: Rom,
+    rom: Rom,
     board_memory: Ram,
     chip_memory: Ram,
 }
@@ -46,8 +44,8 @@ impl MemoryBus {
             chip_memory: Ram::new_on_chip(),
         }
     }
-    pub(in crate::gba) fn load_rom(&mut self, path: impl AsRef<Path>) -> anyhow::Result<()> {
-        self.rom.load(path)
+    pub(in crate::gba) fn load_rom(&mut self, rom: Vec<u8>) -> Result<(), RomError> {
+        self.rom.load(rom)
     }
 
     fn bios_read() -> u32 {

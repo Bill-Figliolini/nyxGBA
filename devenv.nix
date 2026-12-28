@@ -16,7 +16,7 @@
   scripts.watcher = {
     exec = ''
         watchexec -c -e rs \
-        "cargo clippy && cargo test && cargo run"
+        "cargo clippy && cargo test && cargo run -- test-data/suite.gba 1000000"
     '';
     packages = [ pkgs.watchexec ];
   };

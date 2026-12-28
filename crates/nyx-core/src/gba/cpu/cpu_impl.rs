@@ -50,7 +50,7 @@ pub(crate) enum LoadKind {
 }
 
 impl LoadKind {
-    pub fn width(self) -> BusWidth {
+    fn width(self) -> BusWidth {
         match self {
             LoadKind::Word => BusWidth::B32,
             LoadKind::Half | LoadKind::SignedHalf => BusWidth::B16,

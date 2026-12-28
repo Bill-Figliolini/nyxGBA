@@ -1,3 +1,4 @@
 mod fileio;
 
-pub(crate) use fileio::Rom;
+pub(in crate::gba::memory) use fileio::Rom;
+pub use fileio::RomError;

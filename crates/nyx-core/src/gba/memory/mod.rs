@@ -1,11 +1,12 @@
-pub(crate) mod address;
-pub(crate) mod bus;
+mod address;
+mod bus;
 pub(in crate::gba::memory) mod helpers;
 pub(in crate::gba::memory) mod ram;
-pub(crate) mod rom;
+mod rom;
 #[cfg(test)]
-pub(crate) mod test_bus;
+mod test_bus;
 
+pub use rom::RomError;
 #[cfg(test)]
 pub(in crate::gba) use test_bus::TestBus;
 pub(in crate::gba) use {
