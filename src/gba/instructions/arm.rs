@@ -1,6 +1,6 @@
 use crate::gba::{
     bitmanip::{Bitfield, bit},
-    cpu::Register,
+    cpu::{LoadKind, Register},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -11,6 +11,7 @@ pub(crate) struct ArmInstruction {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ArmKind {
     DataProcessing(DataProcessing),
+    Load(Load),
     Unimplemented(Bitfield),
 }
 
@@ -22,6 +23,48 @@ pub(crate) struct DataProcessing {
     pub read_reg: Register,
     pub source: SourceOperand,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Load {
+    pub kind: LoadKind,
+    pub destination_reg: Register,
+    pub address: AddressMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AddressMode {
+    pub base_reg: Register,
+    pub offset: SourceOperand,
+    /// The offset is added to the base when set, and subtracted from it otherwise.
+    pub add_offset: bool,
+    pub indexing: Indexing,
+}
+
+/// Which address is accessed, and whether the base register is updated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Indexing {
+    /// `[Rn, offset]`: accesses the offset address, and leaves the base unchanged.
+    Offset,
+    /// `[Rn, offset]!`: accesses the offset address, and writes it back to the base.
+    PreIndexed,
+    /// `[Rn], offset`: accesses the base address, and writes the offset address back to the base.
+    PostIndexed,
+}
+
+impl Indexing {
+    pub(in crate::gba::instructions) fn from_bits(input: Bitfield) -> Self {
+        let pre_index = input.bit(24);
+        let write_back = input.bit(21);
+        match (pre_index, write_back) {
+            (true, false) => Self::Offset,
+            (true, true) => Self::PreIndexed,
+            // With write_back set this is LDRT/LDRBT, which access memory with user privileges.
+            // The GBA has no memory protection, so they behave as ordinary post-indexed loads.
+            (false, _) => Self::PostIndexed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(u8)]
 pub(crate) enum ArmCondition {
@@ -182,40 +225,45 @@ impl SourceOperand {
             let value = input.bits(0, 8);
             Self::Immediate { value, shift }
         } else {
-            let register = Register::from_bits(input, 0);
-            let kind = ShiftKind::from_bits(input, 5);
-            let shift = if input.bit(4) {
-                Some(Shift {
-                    kind,
-                    amount: ShiftAmount::Register(Register::from_bits(input, 8)),
-                })
-            } else {
-                match (kind, input.bits(7, 5)) {
-                    (ShiftKind::LogicalShiftLeft, 0) => None,
-                    (ShiftKind::LogicalShiftRight | ShiftKind::ArithmeticShiftRight, 0) => {
-                        Some(Shift {
-                            kind,
-                            amount: ShiftAmount::Immediate(32),
-                        })
-                    }
-                    (ShiftKind::RotateRight, 0) => Some(Shift {
-                        kind: ShiftKind::RotateRightExtend,
-                        amount: ShiftAmount::Immediate(1),
-                    }),
-                    (kind, amount) => {
-                        debug_assert!(
-                            0 < amount,
-                            "ShiftAmount::Immediate must be above 0. Only violable if ShiftKind::from_bits starts producing RotateRightExtend"
-                        );
-                        Some(Shift {
-                            kind,
-                            amount: ShiftAmount::Immediate(amount),
-                        })
-                    }
-                }
-            };
-            Self::Register { register, shift }
+            Self::register_from_bits(input)
         }
+    }
+
+    /// Reads bits 0-11 as a register with an optional shift, whatever bit 25 holds.
+    pub(in crate::gba::instructions) fn register_from_bits(input: Bitfield) -> Self {
+        let register = Register::from_bits(input, 0);
+        let kind = ShiftKind::from_bits(input, 5);
+        let shift = if input.bit(4) {
+            Some(Shift {
+                kind,
+                amount: ShiftAmount::Register(Register::from_bits(input, 8)),
+            })
+        } else {
+            match (kind, input.bits(7, 5)) {
+                (ShiftKind::LogicalShiftLeft, 0) => None,
+                (ShiftKind::LogicalShiftRight | ShiftKind::ArithmeticShiftRight, 0) => {
+                    Some(Shift {
+                        kind,
+                        amount: ShiftAmount::Immediate(32),
+                    })
+                }
+                (ShiftKind::RotateRight, 0) => Some(Shift {
+                    kind: ShiftKind::RotateRightExtend,
+                    amount: ShiftAmount::Immediate(1),
+                }),
+                (kind, amount) => {
+                    debug_assert!(
+                        0 < amount,
+                        "ShiftAmount::Immediate must be above 0. Only violable if ShiftKind::from_bits starts producing RotateRightExtend"
+                    );
+                    Some(Shift {
+                        kind,
+                        amount: ShiftAmount::Immediate(amount),
+                    })
+                }
+            }
+        };
+        Self::Register { register, shift }
     }
 }
 

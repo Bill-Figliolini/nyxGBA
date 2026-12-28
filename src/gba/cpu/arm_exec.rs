@@ -4,7 +4,8 @@ use crate::{
             cpu_impl::{Action, Actions, Cpu, MAX_ACTIONS, Primitive},
             flags::FlagApplication,
         },
-        instructions::{ArmKind, ArmOpCode, DataProcessing},
+        instructions::{AddressMode, ArmKind, ArmOpCode, DataProcessing, Indexing, Load},
+        memory::Address,
     },
     log_error,
 };
@@ -12,6 +13,7 @@ use crate::{
 pub(super) fn compute_arm_actions(cpu: &Cpu, arm: ArmKind) -> Actions {
     match arm {
         ArmKind::DataProcessing(data_processing) => compute_data_processing(cpu, data_processing),
+        ArmKind::Load(load) => compute_load(cpu, load),
         ArmKind::Unimplemented(instr) => {
             log_error(&format!("Unknown instruction found: {instr}"));
             [None; MAX_ACTIONS]
@@ -58,6 +60,52 @@ fn compute_data_processing(cpu: &Cpu, instr: DataProcessing) -> Actions {
     }
 
     actions
+}
+
+fn compute_load(cpu: &Cpu, instr: Load) -> Actions {
+    let Load {
+        kind,
+        destination_reg,
+        address,
+    } = instr;
+    let base_reg = address.base_reg;
+    let ResolvedAddress { access, write_back } = resolve_address(cpu, address);
+
+    let mut actions = [None; MAX_ACTIONS];
+    // Written before the load, so that the loaded value wins if both target the same register
+    actions[0] = write_back.map(|value| Action::Primitive(Primitive::Reg(base_reg, value)));
+    actions[1] = Some(Action::Primitive(Primitive::Load {
+        address: access,
+        kind,
+        dest: destination_reg,
+    }));
+    actions
+}
+
+struct ResolvedAddress {
+    /// Not aligned to the width of the access.
+    access: Address,
+    /// New value for the base register, if the instruction updates it.
+    write_back: Option<u32>,
+}
+
+fn resolve_address(cpu: &Cpu, mode: AddressMode) -> ResolvedAddress {
+    let base = cpu.read(mode.base_reg);
+    let (offset, _shifter_carry) = cpu.operand_value(mode.offset);
+    let indexed = if mode.add_offset {
+        base.wrapping_add(offset)
+    } else {
+        base.wrapping_sub(offset)
+    };
+    let (access, write_back) = match mode.indexing {
+        Indexing::Offset => (indexed, None),
+        Indexing::PreIndexed => (indexed, Some(indexed)),
+        Indexing::PostIndexed => (base, Some(indexed)),
+    };
+    ResolvedAddress {
+        access: Address(access),
+        write_back,
+    }
 }
 
 struct ArmOutput {
@@ -410,5 +458,152 @@ mod tests {
         table_test(CARRY_SET_CASES, |&instr| {
             compute_data_processing(&cpu, instr)
         });
+    }
+
+    mod load {
+        use super::*;
+        use crate::gba::{
+            cpu::LoadKind::{self, *},
+            instructions::{Shift, ShiftAmount, ShiftKind},
+        };
+        use Indexing::*;
+
+        const ADD: bool = true;
+        const SUB: bool = false;
+
+        /// R15 holds the address after the instruction, as `fetch` leaves it.
+        fn load_cpu() -> Cpu {
+            let mut cpu = Cpu::new();
+            cpu.write(R1, 0x0300_0010);
+            cpu.write(R2, 0x4);
+            cpu.write(R3, 0xFFFF_FFFC);
+            cpu.write(R15, 0x0800_0004);
+            cpu
+        }
+
+        fn load_cpu_carry_set() -> Cpu {
+            let mut cpu = load_cpu();
+            cpu.cpsr.set_carry(true);
+            cpu
+        }
+
+        const fn imm(value: u32) -> SourceOperand {
+            SourceOperand::Immediate { value, shift: 0 }
+        }
+
+        const fn reg(register: Register) -> SourceOperand {
+            SourceOperand::Register {
+                register,
+                shift: None,
+            }
+        }
+
+        const fn shifted(register: Register, kind: ShiftKind, amount: u32) -> SourceOperand {
+            SourceOperand::Register {
+                register,
+                shift: Some(Shift {
+                    kind,
+                    amount: ShiftAmount::Immediate(amount),
+                }),
+            }
+        }
+
+        const fn load(
+            kind: LoadKind,
+            destination_reg: Register,
+            base_reg: Register,
+            add_offset: bool,
+            offset: SourceOperand,
+            indexing: Indexing,
+        ) -> Load {
+            Load {
+                kind,
+                destination_reg,
+                address: AddressMode {
+                    base_reg,
+                    offset,
+                    add_offset,
+                    indexing,
+                },
+            }
+        }
+
+        const fn expect_load(kind: LoadKind, dest: Register, address: u32) -> Actions {
+            [
+                None,
+                Some(Action::Primitive(Primitive::Load {
+                    address: Address(address),
+                    kind,
+                    dest,
+                })),
+                None,
+                None,
+            ]
+        }
+
+        /// Expects the base register write to come before the load.
+        const fn expect_write_back(
+            base: Register,
+            new_base: u32,
+            kind: LoadKind,
+            dest: Register,
+            address: u32,
+        ) -> Actions {
+            let mut actions = expect_load(kind, dest, address);
+            actions[0] = Some(Action::Primitive(Primitive::Reg(base, new_base)));
+            actions
+        }
+
+        #[rustfmt::skip]
+        const CASES: &[(Load, Actions)] = &[
+            // Offset: adds or subtracts the offset, without updating the base
+            (load(Word, R0, R1, ADD, imm(4), Offset), expect_load(Word, R0, 0x0300_0014)),
+            (load(Word, R0, R1, SUB, imm(4), Offset), expect_load(Word, R0, 0x0300_000C)),
+            // Pre-indexed: accesses the offset address, and writes it back
+            (load(Word, R0, R1, ADD, reg(R2), PreIndexed), expect_write_back(R1, 0x0300_0014, Word, R0, 0x0300_0014)),
+            (load(Word, R0, R1, SUB, reg(R2), PreIndexed), expect_write_back(R1, 0x0300_000C, Word, R0, 0x0300_000C)),
+            // Post-indexed: accesses the original base, and writes the offset address back
+            (load(Word, R0, R1, ADD, imm(4), PostIndexed), expect_write_back(R1, 0x0300_0014, Word, R0, 0x0300_0010)),
+            (load(Word, R0, R1, SUB, imm(4), PostIndexed), expect_write_back(R1, 0x0300_000C, Word, R0, 0x0300_0010)),
+            // The base is written before the load when it is also the destination
+            (load(Word, R1, R1, ADD, imm(4), PostIndexed), expect_write_back(R1, 0x0300_0014, Word, R1, 0x0300_0010)),
+            // The kind is passed through
+            (load(Half, R0, R1, ADD, imm(0), Offset), expect_load(Half, R0, 0x0300_0010)),
+            (load(SignedHalf, R0, R1, ADD, imm(0), Offset), expect_load(SignedHalf, R0, 0x0300_0010)),
+            (load(Byte, R0, R1, ADD, imm(0), Offset), expect_load(Byte, R0, 0x0300_0010)),
+            (load(SignedByte, R0, R1, ADD, imm(0), Offset), expect_load(SignedByte, R0, 0x0300_0010)),
+            // Misaligned addresses are left for the load to align
+            (load(Word, R0, R1, ADD, imm(3), Offset), expect_load(Word, R0, 0x0300_0013)),
+            // R15 as base reads as the instruction's address + 8
+            (load(Word, R0, R15, ADD, imm(4), Offset), expect_load(Word, R0, 0x0800_000C)),
+            // Register offsets are shifted
+            (load(Word, R0, R1, ADD, shifted(R2, ShiftKind::LogicalShiftLeft, 2), Offset), expect_load(Word, R0, 0x0300_0020)),
+            // Rotate right extend shifts in a clear carry
+            (load(Word, R0, R1, ADD, shifted(R2, ShiftKind::RotateRightExtend, 1), Offset), expect_load(Word, R0, 0x0300_0012)),
+            // Addresses wrap around in both directions
+            (load(Word, R0, R3, ADD, imm(8), Offset), expect_load(Word, R0, 0x0000_0004)),
+            (load(Word, R0, R2, SUB, imm(8), PreIndexed), expect_write_back(R2, 0xFFFF_FFFC, Word, R0, 0xFFFF_FFFC)),
+        ];
+
+        /// Rows run against `load_cpu_carry_set`.
+        #[rustfmt::skip]
+        const CARRY_SET_CASES: &[(Load, Actions)] = &[
+            // Rotate right extend shifts in a set carry (0x0300_0010 + 0x8000_0002)
+            (load(Word, R0, R1, ADD, shifted(R2, ShiftKind::RotateRightExtend, 1), Offset), expect_load(Word, R0, 0x8300_0012)),
+            // Subtracting the offset does not borrow through the carry flag
+            (load(Word, R0, R1, SUB, imm(4), Offset), expect_load(Word, R0, 0x0300_000C)),
+        ];
+
+        #[test]
+        fn load_tests() {
+            let cpu = load_cpu();
+            table_test(CASES, |&instr| compute_load(&cpu, instr));
+        }
+
+        #[test]
+        fn load_carry_set_tests() {
+            let cpu = load_cpu_carry_set();
+            table_test(CARRY_SET_CASES, |&instr| compute_load(&cpu, instr));
+        }
     }
 }

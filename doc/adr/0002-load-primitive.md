@@ -1,6 +1,6 @@
 # ADR-0002: Self-contained Load primitive
 
-- **Status:** Accepted, not yet implemented
+- **Status:** Accepted. Implemented for single loads (LDR, LDRB, LDRH, LDRSB, LDRSH); SWP and LDM are not
 - **Date:** 2026-12-27
 - **Builds on:** [ADR-0001](0001-compute-apply-action-model.md), open questions 1 and 2
 - **Related issues:** #2 (Load primitive), #3 (branches and data transfers)

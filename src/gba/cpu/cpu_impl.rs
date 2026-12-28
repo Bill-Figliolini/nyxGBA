@@ -22,15 +22,65 @@ pub(crate) struct Cpu {
 pub(crate) enum Primitive {
     Reg(Register, u32),
     Flags(FlagApplication),
-    Read {
-        address: Address,
-        width: BusWidth,
-    },
     Write {
         address: Address,
         width: BusWidth,
         value: u32,
     },
+    Load {
+        address: Address,
+        kind: LoadKind,
+        dest: Register,
+    },
+}
+
+/// Width of a load, and how the value read is extended to fill the register.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum LoadKind {
+    /// LDR, SWP
+    Word,
+    /// LDRH
+    Half,
+    /// LDRSH
+    SignedHalf,
+    /// LDRB, SWPB
+    Byte,
+    /// LDRSB
+    SignedByte,
+}
+
+impl LoadKind {
+    pub fn width(self) -> BusWidth {
+        match self {
+            LoadKind::Word => BusWidth::B32,
+            LoadKind::Half | LoadKind::SignedHalf => BusWidth::B16,
+            LoadKind::Byte | LoadKind::SignedByte => BusWidth::B8,
+        }
+    }
+
+    fn align(self, address: Address) -> Address {
+        match self.width() {
+            BusWidth::B8 => address,
+            BusWidth::B16 => Address(address.0 & !1),
+            BusWidth::B32 => Address(address.0 & !3),
+        }
+    }
+
+    fn convert(self, address: Address, value: u32) -> u32 {
+        match self {
+            LoadKind::Word => value.rotate_right((address.0 & 3).strict_mul(8)),
+            LoadKind::Half => value.rotate_right((address.0 & 1).strict_mul(8)),
+            LoadKind::SignedHalf if address.0 & 1 == 1 => sign_extend(value >> 8, 8),
+            LoadKind::SignedHalf => sign_extend(value, 16),
+            LoadKind::Byte => value,
+            LoadKind::SignedByte => sign_extend(value, 8),
+        }
+    }
+}
+
+fn sign_extend(value: u32, width: u32) -> u32 {
+    let shift = u32::BITS.strict_sub(width);
+    ((value << shift).cast_signed() >> shift).cast_unsigned()
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -81,12 +131,19 @@ impl Cpu {
             Action::Primitive(primitive) => match primitive {
                 Primitive::Reg(register, value) => self.write(register, value),
                 Primitive::Flags(flags) => self.cpsr.apply(flags),
-                Primitive::Read { address, width } => _ = bus.read(address, width),
                 Primitive::Write {
                     address,
                     width,
                     value,
                 } => bus.write(address, width, Bitfield::new(value)),
+                Primitive::Load {
+                    address,
+                    kind,
+                    dest,
+                } => {
+                    let value = bus.read(kind.align(address), kind.width());
+                    self.write(dest, kind.convert(address, value.value()));
+                }
             },
         }
     }
@@ -206,6 +263,225 @@ mod tests {
             let actual_result = immediate_test(value, shift);
 
             assert_eq!(actual_result, expected_result);
+        }
+    }
+
+    mod load {
+        use super::*;
+        use crate::{gba::memory::TestBus, test_support::table_test};
+        use BusWidth::*;
+        use LoadKind::*;
+        use Register::*;
+
+        /// A load to apply, the address and width it should read from the bus, and the value the
+        /// bus returns.
+        #[derive(Debug)]
+        struct Load {
+            address: u32,
+            kind: LoadKind,
+            dest: Register,
+            bus_address: u32,
+            bus_width: BusWidth,
+            bus_value: u32,
+        }
+
+        /// A load that reads the bus at the address it was given.
+        const fn load(
+            address: u32,
+            kind: LoadKind,
+            dest: Register,
+            bus_width: BusWidth,
+            bus_value: u32,
+        ) -> Load {
+            misaligned_load(address, kind, dest, address, bus_width, bus_value)
+        }
+
+        const fn misaligned_load(
+            address: u32,
+            kind: LoadKind,
+            dest: Register,
+            bus_address: u32,
+            bus_width: BusWidth,
+            bus_value: u32,
+        ) -> Load {
+            Load {
+                address,
+                kind,
+                dest,
+                bus_address,
+                bus_width,
+                bus_value,
+            }
+        }
+
+        /// CPU with a distinct non-zero value in every register, so that any write is visible.
+        fn fixture_cpu() -> Cpu {
+            let mut cpu = Cpu::new();
+            for (register, value) in Register::ALL.into_iter().zip(0xDEAD_BE00..) {
+                cpu.write(register, value);
+            }
+            cpu
+        }
+
+        /// Applies the load and returns every register that changed, with its new value.
+        /// `TestBus` panics unless there is exactly one read, with `bus_address` and `bus_width`.
+        fn changed_registers(load: &Load) -> Vec<(Register, u32)> {
+            let before = fixture_cpu();
+            let mut cpu = fixture_cpu();
+            let mut bus = TestBus::new(
+                vec![(
+                    Address(load.bus_address),
+                    load.bus_width,
+                    Bitfield::new(load.bus_value),
+                )],
+                vec![],
+            );
+
+            cpu.apply(
+                Action::Primitive(Primitive::Load {
+                    address: Address(load.address),
+                    kind: load.kind,
+                    dest: load.dest,
+                }),
+                &mut bus,
+            );
+
+            // Compares stored values, as `Cpu::read` offsets R15.
+            Register::ALL
+                .into_iter()
+                .filter(|&register| cpu.registers[register] != before.registers[register])
+                .map(|register| (register, cpu.registers[register]))
+                .collect()
+        }
+
+        /// Aligned loads only.
+        #[test]
+        #[rustfmt::skip]
+        fn writes_extended_value_to_only_the_destination() {
+            table_test(
+                &[
+                    // Word: loads the full word
+                    (load(0x0300_0000, Word, R0, B32, 0x1234_5678), vec![(R0, 0x1234_5678)]),
+                    // Word: keeps the high bit
+                    (load(0x0300_0004, Word, R1, B32, 0xFFFF_FFFF), vec![(R1, 0xFFFF_FFFF)]),
+                    // Word: loading zero still overwrites the destination
+                    (load(0x0300_0000, Word, R2, B32, 0), vec![(R2, 0)]),
+                    // Word: R15 can be a destination, and stores the value without the read offset
+                    (load(0x0300_0000, Word, R15, B32, 0x0800_0100), vec![(R15, 0x0800_0100)]),
+                    // Half: replaces the whole register, clearing the upper half
+                    (load(0x0300_0000, Half, R3, B16, 0x1234), vec![(R3, 0x1234)]),
+                    // Half: does not sign-extend
+                    (load(0x0300_0000, Half, R4, B16, 0x8000), vec![(R4, 0x8000)]),
+                    // Half: upper halfword of a word is aligned, so is not rotated
+                    (load(0x0300_0002, Half, R5, B16, 0x1234), vec![(R5, 0x1234)]),
+                    // SignedHalf: fills the upper half with ones when bit 15 is set
+                    (load(0x0300_0000, SignedHalf, R6, B16, 0x8000), vec![(R6, 0xFFFF_8000)]),
+                    // SignedHalf: extends from bit 15, not bit 7
+                    (load(0x0300_0002, SignedHalf, R7, B16, 0x7FFF), vec![(R7, 0x7FFF)]),
+                    // Byte: replaces the whole register, clearing the upper bytes
+                    (load(0x0300_0000, Byte, R8, B8, 0x12), vec![(R8, 0x12)]),
+                    // Byte: does not sign-extend
+                    (load(0x0300_0000, Byte, R9, B8, 0x80), vec![(R9, 0x80)]),
+                    // Byte: every address is aligned, so odd addresses are not rotated
+                    (load(0x0300_0003, Byte, R10, B8, 0x12), vec![(R10, 0x12)]),
+                    // SignedByte: fills the upper bytes with ones when bit 7 is set
+                    (load(0x0300_0000, SignedByte, R11, B8, 0x80), vec![(R11, 0xFFFF_FF80)]),
+                    // SignedByte: clears the upper bytes when bit 7 is clear, at an odd address
+                    (load(0x0300_0003, SignedByte, R12, B8, 0x7F), vec![(R12, 0x7F)]),
+                ],
+                changed_registers,
+            );
+        }
+
+        /// Byte loads are absent, as they are aligned at every address.
+        #[test]
+        #[rustfmt::skip]
+        fn misaligned_loads_read_the_aligned_address_and_convert_the_value() {
+            table_test(
+                &[
+                    // Word: rotates right by 8 bits for each byte of misalignment
+                    (misaligned_load(0x0300_0001, Word, R0, 0x0300_0000, B32, 0x1122_3344), vec![(R0, 0x4411_2233)]),
+                    (misaligned_load(0x0300_0002, Word, R1, 0x0300_0000, B32, 0x1122_3344), vec![(R1, 0x3344_1122)]),
+                    (misaligned_load(0x0300_0003, Word, R2, 0x0300_0000, B32, 0x1122_3344), vec![(R2, 0x2233_4411)]),
+                    // Word: aligns down to the containing word, not to a larger block
+                    (misaligned_load(0x0300_7FFF, Word, R3, 0x0300_7FFC, B32, 0x1122_3344), vec![(R3, 0x2233_4411)]),
+                    // Half: rotates as a 32-bit value, so the low byte moves to the top of the register
+                    (misaligned_load(0x0300_0001, Half, R4, 0x0300_0000, B16, 0x1122), vec![(R4, 0x2200_0011)]),
+                    // Half: in the upper halfword of a word, still rotates by only 8 bits
+                    (misaligned_load(0x0300_0003, Half, R5, 0x0300_0002, B16, 0x1122), vec![(R5, 0x2200_0011)]),
+                    // Half: does not sign-extend
+                    (misaligned_load(0x0300_0001, Half, R6, 0x0300_0000, B16, 0x8000), vec![(R6, 0x0000_0080)]),
+                    // SignedHalf: loads only the upper byte, and extends from its bit 7
+                    (misaligned_load(0x0300_0001, SignedHalf, R7, 0x0300_0000, B16, 0x807F), vec![(R7, 0xFFFF_FF80)]),
+                    // SignedHalf: the sign of the lower byte is ignored
+                    (misaligned_load(0x0300_0001, SignedHalf, R8, 0x0300_0000, B16, 0x7F80), vec![(R8, 0x0000_007F)]),
+                    // SignedHalf: behaves the same in the upper halfword of a word
+                    (misaligned_load(0x0300_0003, SignedHalf, R9, 0x0300_0002, B16, 0x807F), vec![(R9, 0xFFFF_FF80)]),
+                ],
+                changed_registers,
+            );
+        }
+    }
+
+    mod step {
+        use super::*;
+        use crate::gba::memory::TestBus;
+        use BusWidth::*;
+        use Register::*;
+
+        const PC: u32 = 0x0800_0000;
+
+        /// Steps one instruction at `PC`, starting with R1 as `0x0300_0010` and carry clear.
+        /// `TestBus` panics if there are any reads besides the fetch and `reads`.
+        fn step(instruction: u32, reads: &[(u32, BusWidth, u32)]) -> Cpu {
+            let mut cpu = Cpu::new();
+            cpu.write(R1, 0x0300_0010);
+            cpu.write(R15, PC);
+            let reads = [(PC, B32, instruction)]
+                .iter()
+                .chain(reads)
+                .map(|&(address, width, value)| (Address(address), width, Bitfield::new(value)))
+                .collect();
+            let mut bus = TestBus::new(reads, vec![]);
+
+            cpu.step(&mut bus);
+
+            cpu
+        }
+
+        #[test]
+        fn load_writes_destination_and_base() {
+            // LDRSH r0, [r1, #-2]!
+            let cpu = step(0xE171_00F2, &[(0x0300_000E, B16, 0x8000)]);
+
+            assert_eq!(cpu.registers[R0], 0xFFFF_8000);
+            assert_eq!(cpu.registers[R1], 0x0300_000E);
+            assert_eq!(cpu.registers[R15], PC + 4);
+        }
+
+        #[test]
+        fn loaded_value_wins_over_write_back_to_the_same_register() {
+            // LDR r1, [r1], #4
+            let cpu = step(0xE491_1004, &[(0x0300_0010, B32, 0x1234_5678)]);
+
+            assert_eq!(cpu.registers[R1], 0x1234_5678);
+        }
+
+        #[test]
+        fn load_to_r15_branches() {
+            // LDR pc, [r1]
+            let cpu = step(0xE591_F000, &[(0x0300_0010, B32, 0x0800_0100)]);
+
+            assert_eq!(cpu.registers[R15], 0x0800_0100);
+        }
+
+        #[test]
+        fn load_with_failed_condition_only_fetches() {
+            // LDRCS r0, [r1], #4
+            let cpu = step(0x2491_0004, &[]);
+
+            assert_eq!(cpu.registers[R0], 0);
+            assert_eq!(cpu.registers[R1], 0x0300_0010);
         }
     }
 
