@@ -67,7 +67,10 @@ mod tests {
     }
     #[test]
     fn opens_file() {
-        let path = Path::new("./test-data/suite.gba");
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-data/suite.gba"
+        ));
         let mut rom = Rom::new();
 
         rom.load(path).unwrap();

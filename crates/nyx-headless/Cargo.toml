@@ -1,0 +1,10 @@
+[package]
+name = "nyx-headless"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nyx-core.workspace = true
+
+[lints]
+workspace = true
