@@ -156,10 +156,16 @@ impl Cpu {
     }
 
     pub(super) fn write(&mut self, reg: Register, value: u32) {
-        if let Register::R15 = reg {
+        self.registers[reg] = if let Register::R15 = reg {
             // TODO: Flush Precache pipeline when added
-        }
-        self.registers[reg] = value;
+            self.align_to_instruction(value)
+        } else {
+            value
+        };
+    }
+
+    fn align_to_instruction(&self, address: u32) -> u32 {
+        address & !self.instruction_width().strict_sub(1)
     }
 
     #[allow(clippy::unused_self, reason = "will be needed once thumb is added")]
@@ -423,6 +429,36 @@ mod tests {
         }
     }
 
+    mod write {
+        use super::*;
+        use crate::test_support::table_test;
+        use Register::*;
+
+        #[test]
+        #[rustfmt::skip]
+        fn aligns_only_r15() {
+            table_test(
+                &[
+                    // R15: an aligned address is unchanged
+                    ((R15, 0x0800_0104), 0x0800_0104),
+                    // R15: rounds down to a word, clearing each low bit
+                    ((R15, 0x0800_0105), 0x0800_0104),
+                    ((R15, 0x0800_0106), 0x0800_0104),
+                    ((R15, 0x0800_0107), 0x0800_0104),
+                    // Other registers keep their low bits
+                    ((R0, 0x0800_0107), 0x0800_0107),
+                    ((R14, 0x0800_0107), 0x0800_0107),
+                ],
+                |&(register, value)| {
+                    let mut cpu = Cpu::new();
+                    cpu.write(register, value);
+                    // Compares the stored value, as `Cpu::read` offsets R15.
+                    cpu.registers[register]
+                },
+            );
+        }
+    }
+
     mod step {
         use super::*;
         use crate::gba::memory::TestBus;
@@ -473,6 +509,22 @@ mod tests {
             let cpu = step(0xE591_F000, &[(0x0300_0010, B32, 0x0800_0100)]);
 
             assert_eq!(cpu.registers[R15], 0x0800_0100);
+        }
+
+        #[test]
+        fn load_to_r15_aligns_the_loaded_value() {
+            // LDR pc, [r1]
+            let cpu = step(0xE591_F000, &[(0x0300_0010, B32, 0x0800_0103)]);
+
+            assert_eq!(cpu.registers[R15], 0x0800_0100);
+        }
+
+        #[test]
+        fn data_processing_to_r15_aligns_the_result() {
+            // ADD pc, r1, #2
+            let cpu = step(0xE281_F002, &[]);
+
+            assert_eq!(cpu.registers[R15], 0x0300_0010);
         }
 
         #[test]
