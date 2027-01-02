@@ -37,6 +37,12 @@ impl Bitfield {
         let bits: u32 = u32::BITS;
         (self.0.strict_shr(start)) & (u32::MAX.strict_shr(bits.strict_sub(length)))
     }
+
+    /// Reads the field as a two's complement number, whose sign is the field's highest bit.
+    pub(crate) fn signed_bits(self, start: u32, length: u32) -> i32 {
+        let unused = u32::BITS.strict_sub(length);
+        (self.bits(start, length) << unused).cast_signed() >> unused
+    }
 }
 
 #[cfg(test)]
@@ -65,6 +71,7 @@ impl Display for Bitfield {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::table_test;
 
     #[test]
     fn reads_arbitrary_bit() {
@@ -119,5 +126,31 @@ mod tests {
         let result = bitfield.bits(0, 32);
 
         assert_eq!(result, u32::MAX);
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn signed_bits_extends_from_the_highest_bit_of_the_field() {
+        table_test(
+            &[
+                // (value, start, length)
+                ((0x0000_0000, 0, 24), 0),
+                // Either side of the sign boundary
+                ((0x007F_FFFF, 0, 24), 8_388_607),
+                ((0x0080_0000, 0, 24), -8_388_608),
+                ((0x00FF_FFFF, 0, 24), -1),
+                // Bits above the field do not affect the result
+                ((0xFF00_0001, 0, 24), 1),
+                // Bits below the field do not affect the result
+                ((0x0000_80FF, 8, 8), -128),
+                ((0x0000_7FFF, 8, 8), 127),
+                // A field that ends at bit 31
+                ((0xF000_0000, 28, 4), -1),
+                // The shortest and longest fields
+                ((0x0000_0001, 0, 1), -1),
+                ((0x8000_0000, 0, 32), i32::MIN),
+            ],
+            |&(value, start, length)| Bitfield::new(value).signed_bits(start, length),
+        );
     }
 }

@@ -79,8 +79,7 @@ impl LoadKind {
 }
 
 fn sign_extend(value: u32, width: u32) -> u32 {
-    let shift = u32::BITS.strict_sub(width);
-    ((value << shift).cast_signed() >> shift).cast_unsigned()
+    Bitfield::new(value).signed_bits(0, width).cast_unsigned()
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
