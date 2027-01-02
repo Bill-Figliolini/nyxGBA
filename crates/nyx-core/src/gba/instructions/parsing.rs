@@ -10,6 +10,8 @@ use crate::gba::{
     },
 };
 
+use super::arm::Branch;
+
 pub(crate) fn parse_arm(input: Bitfield) -> ArmInstruction {
     let condition = ArmCondition::new(input.bits(28, 4));
     let kind = if is_data_processing(input) {
@@ -18,6 +20,10 @@ pub(crate) fn parse_arm(input: Bitfield) -> ArmInstruction {
         parse_word_or_byte_load(input)
     } else if is_halfword_or_signed_load(input) {
         parse_halfword_or_signed_load(input)
+    } else if is_branch(input) {
+        parse_branch(input)
+    } else if is_branch_exchange(input) {
+        parse_branch_exchange(input)
     } else {
         ArmKind::Unimplemented(input)
     };
@@ -138,6 +144,28 @@ fn build_load(input: Bitfield, kind: LoadKind, offset: SourceOperand) -> ArmKind
     })
 }
 
+fn is_branch(input: Bitfield) -> bool {
+    input.bits(25, 3) == 0b101
+}
+
+fn is_branch_exchange(input: Bitfield) -> bool {
+    input.bits(4, 24) == 0x12_FFF1
+}
+
+fn parse_branch(input: Bitfield) -> ArmKind {
+    let offset = input.signed_bits(0, 24) << 2;
+    let inner = Branch {
+        link: input.bit(24),
+        offset,
+    };
+    ArmKind::Branch(inner)
+}
+
+fn parse_branch_exchange(input: Bitfield) -> ArmKind {
+    let register = Register::from_bits(input, 0);
+    ArmKind::BranchExchange(register)
+}
+
 #[cfg(test)]
 mod tests {
     // Responsible only for the kind field of an instruction
@@ -171,7 +199,7 @@ mod tests {
             let input = Bitfield::new(instr);
             match parse_arm(input).kind {
                 ArmKind::DataProcessing(_) => true,
-                ArmKind::Load(_) => false,
+                ArmKind::Load(_) | ArmKind::Branch(_) | ArmKind::BranchExchange(_) => false,
                 ArmKind::Unimplemented(raw) => {
                     assert_eq!(raw, input);
                     false
@@ -399,6 +427,88 @@ mod tests {
         #[test]
         fn neighbouring_encodings_are_unimplemented() {
             for &instr in NOT_LOAD_CASES {
+                let input = Bitfield::new(instr);
+                assert_eq!(parse_arm(input).kind, ArmKind::Unimplemented(input));
+            }
+        }
+    }
+
+    mod branch {
+        // Encodings are the ARM test vectors in doc/branch-instructions.md.
+        // Vectors that differ only in CPU state share an encoding, so they appear once here.
+        use super::*;
+        use crate::gba::instructions::arm::Branch;
+
+        const fn b(offset: i32) -> ArmKind {
+            ArmKind::Branch(Branch {
+                link: false,
+                offset,
+            })
+        }
+
+        const fn bl(offset: i32) -> ArmKind {
+            ArmKind::Branch(Branch { link: true, offset })
+        }
+
+        #[rustfmt::skip]
+        const BRANCH_CASES: &[(u32, ArmKind)] = &[
+            // B, offset field 0
+            (0xEA00_0000, b(0)),
+            // B to the next instruction
+            (0xEAFF_FFFF, b(-4)),
+            // B to itself
+            (0xEAFF_FFFE, b(-8)),
+            // B forward
+            (0xEA00_0001, b(4)),
+            // B, furthest forward
+            (0xEA7F_FFFF, b(33_554_428)),
+            // B, furthest back
+            (0xEA80_0000, b(-33_554_432)),
+            // BL, offset field 0
+            (0xEB00_0000, bl(0)),
+            // BL to itself
+            (0xEBFF_FFFE, bl(-8)),
+            // BEQ
+            (0x0A00_003E, b(248)),
+            // BLNE
+            (0x1BFF_FFBE, bl(-264)),
+        ];
+
+        #[rustfmt::skip]
+        const BRANCH_EXCHANGE_CASES: &[(u32, ArmKind)] = &[
+            // BX r0
+            (0xE12F_FF10, ArmKind::BranchExchange(Register::R0)),
+            // BX pc
+            (0xE12F_FF1F, ArmKind::BranchExchange(Register::R15)),
+            // BXEQ r3
+            (0x012F_FF13, ArmKind::BranchExchange(Register::R3)),
+        ];
+
+        #[rustfmt::skip]
+        const NOT_BRANCH_EXCHANGE_CASES: &[u32] = &[
+            // BLX r0: ARMv5 only
+            0xE12F_FF30,
+            // MRS r0, CPSR
+            0xE10F_0000,
+            // MSR CPSR_fc, r0
+            0xE129_F000,
+        ];
+
+        #[test]
+        fn branches() {
+            table_test(BRANCH_CASES, |&instr| parse_arm(Bitfield::new(instr)).kind);
+        }
+
+        #[test]
+        fn branch_exchanges() {
+            table_test(BRANCH_EXCHANGE_CASES, |&instr| {
+                parse_arm(Bitfield::new(instr)).kind
+            });
+        }
+
+        #[test]
+        fn neighbours_of_branch_exchange_are_unimplemented() {
+            for &instr in NOT_BRANCH_EXCHANGE_CASES {
                 let input = Bitfield::new(instr);
                 assert_eq!(parse_arm(input).kind, ArmKind::Unimplemented(input));
             }

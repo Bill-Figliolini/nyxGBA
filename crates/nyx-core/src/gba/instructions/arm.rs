@@ -12,6 +12,9 @@ pub(crate) struct ArmInstruction {
 pub(crate) enum ArmKind {
     DataProcessing(DataProcessing),
     Load(Load),
+    Branch(Branch),
+    /// BX, with the register holding the target
+    BranchExchange(Register),
     Unimplemented(Bitfield),
 }
 
@@ -38,6 +41,14 @@ pub(crate) struct AddressMode {
     /// The offset is added to the base when set, and subtracted from it otherwise.
     pub add_offset: bool,
     pub indexing: Indexing,
+}
+
+/// B and BL
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Branch {
+    pub link: bool,
+    /// In bytes, relative to the PC as an instruction reads it: 8 past the branch itself.
+    pub offset: i32,
 }
 
 /// Which address is accessed, and whether the base register is updated.

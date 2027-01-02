@@ -14,6 +14,10 @@ pub(super) fn compute_arm_actions(cpu: &Cpu, arm: ArmKind) -> Actions {
     match arm {
         ArmKind::DataProcessing(data_processing) => compute_data_processing(cpu, data_processing),
         ArmKind::Load(load) => compute_load(cpu, load),
+        ArmKind::Branch(_) | ArmKind::BranchExchange(_) => {
+            log_error(&format!("Branches are not implemented: {arm:?}"));
+            [None; MAX_ACTIONS]
+        }
         ArmKind::Unimplemented(instr) => {
             log_error(&format!("Unknown instruction found: {instr}"));
             [None; MAX_ACTIONS]
